@@ -11,7 +11,9 @@ writes everything under `/tmp/scan-out`:
 ```
 /tmp/scan-out/
 ├── report.txt        # concatenated raw output of every selected check (main artifact)
-├── summary.txt       # plain-text summary table
+├── summary.txt       # plain-text summary table + findings for failed checks
+├── summary.md        # Markdown summary for GitHub Actions step summaries
+├── findings.tsv      # check<TAB>headline finding for every failed check
 ├── results.tsv       # status, check, exit code, duration_s, description
 ├── logs/
 │   ├── <check>.log   # raw output of one check (tool version printed at top)
@@ -37,7 +39,13 @@ UTC timestamp, and selected checks. Each check then appears as:
 <raw tool output>
 ```
 
-A summary table is appended at the end.
+A summary table is appended at the end, followed by a `failed check findings`
+block with the concrete finding lines for every failed check. `summary.md`
+contains the same information as a Markdown table plus fenced findings sections
+(ready for `$GITHUB_STEP_SUMMARY`), and `findings.tsv` has one tab-separated
+headline finding per failed check for CI annotations. When a check has more
+than `GUARD_MAX_FINDINGS` (default 8) finding lines only the first lines are
+shown, followed by the remaining count and the log path.
 
 ## Exit codes
 

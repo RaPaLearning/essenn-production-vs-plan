@@ -56,8 +56,27 @@ jobs:
       - name: Add result summary
         if: always()
         run: |
-          if [[ -f "$RUNNER_TEMP/guard-out/summary.txt" ]]; then
-            cat "$RUNNER_TEMP/guard-out/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$RUNNER_TEMP/guard-out/summary.md" ]]; then
+            cat "$RUNNER_TEMP/guard-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -f "$RUNNER_TEMP/guard-out/summary.txt" ]]; then
+            {
+              echo '```'
+              cat "$RUNNER_TEMP/guard-out/summary.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Annotate failed checks
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/guard-out/findings.tsv" ]]; then
+            while IFS=$'\t' read -r check finding; do
+              [[ -n "$check" ]] || continue
+              finding="${finding//'%'/%25}"
+              finding="${finding//$'\r'/%0D}"
+              finding="${finding//$'\n'/%0A}"
+              echo "::error title=guard-my-code: $check::${finding}"
+            done < "$RUNNER_TEMP/guard-out/findings.tsv"
           fi
 
       - name: Upload full report

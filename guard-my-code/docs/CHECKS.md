@@ -67,6 +67,31 @@ Registry rules (`p/python`) are opt-in because they require network and add
 GUARD_SEMGREP_REGISTRY=1 ./verify-fixtures.sh
 ```
 
+## Failure findings and summaries
+
+Each failed check is summarized with concrete, actionable finding lines instead
+of only its generic description. The scanner extracts the relevant tool lines
+(file:line, rule code, package name, advisory, coverage failure, ...) and writes:
+
+- `summary.txt` / console: failed-check findings in full (up to
+  `GUARD_MAX_FINDINGS`, default `8`, lines per check; the remaining count and
+  log path are appended when truncated),
+- `summary.md`: the same table + findings as Markdown for GitHub step summaries,
+- `findings.tsv`: one `check<TAB>headline finding` row per failed check for CI
+  annotations (e.g. GitHub Actions `::error`).
+
+Examples of extracted findings:
+
+- `deps`: `pyproject.toml: DEP002 'xlrd' defined as a dependency but not used in the codebase`
+  (deptry's `DEP001` = missing, `DEP002` = unused, `DEP003` = transitive, etc.)
+- `shell`: `./deploy.sh:5: SC2086 (info): Double quote to prevent globbing and word splitting.`
+- `cve`: `Found 143 known vulnerabilities...` plus the first blocking advisories
+  (package, advisory ID, installed version, fixed version)
+- `tests`: `Coverage failure: total of 99 is less than fail-under=100`, low-coverage
+  files, or failing `FAILED`/`ERROR` test lines.
+
+Full raw output remains in `logs/<check>.log` and `report.txt`.
+
 ## Fast paths
 
 - `--fast` skips `sast` and `tests`.

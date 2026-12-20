@@ -32,6 +32,7 @@
 #   GUARD_COVERAGE_MIN=100   minimum coverage percentage
 #   GUARD_VULTURE_CONF=80    vulture min-confidence (0-100)
 #   GUARD_XENON_MAX=C        max allowed radon complexity (A-F)
+#   GUARD_MAX_FINDINGS=8     max finding lines shown per failed check
 #   GUARD_TEST_CMD=""        custom command that must produce coverage data
 #   GUARD_PYTHON=""          interpreter (default: target .venv/bin/python or python3)
 #   GUARD_CVE_STATE=""       CVE tracker state (default: <output>/cve-state.json)
@@ -44,7 +45,9 @@
 #
 # Outputs (under the output directory):
 #   report.txt        concatenated raw output of all selected checks
-#   summary.txt       plain-text pass/fail summary
+#   summary.txt       plain-text pass/fail summary + findings for failed checks
+#   summary.md        Markdown summary for GitHub step summaries
+#   findings.tsv      check<TAB>one-line finding for each failed check
 #   results.tsv       status, check, exit code, duration, description
 #   logs/<check>.log  per-check raw output
 #   coverage-html/    coverage report when tests ran
@@ -103,6 +106,8 @@ WORK_DIR=""
 CACHE_DIR=""
 REPORT_FILE=""
 SUMMARY_FILE=""
+SUMMARY_MD=""
+FINDINGS_FILE=""
 RESULTS_FILE=""
 CVE_STATE=""
 CVE_WAIVERS=""
@@ -144,7 +149,7 @@ desc_of() {
     security)   echo "bandit insecure-code patterns" ;;
     sast)       echo "semgrep SAST (bundled rules; registry rules optional)" ;;
     secrets)    echo "detect-secrets + gitleaks working-tree secret scan" ;;
-    deps)       echo "deptry unused/missing dependencies" ;;
+    deps)       echo "deptry dependency issues (missing DEP001, unused DEP002, ...)" ;;
     cve)        echo "CVE tracker: new/reopened/open/resolved advisories + waivers" ;;
     lockfile)   echo "uv lock --check (lockfile is up to date)" ;;
     complexity) echo "xenon cyclomatic complexity (max ${XENON_MAX})" ;;
@@ -859,6 +864,136 @@ check_tests() {
   return "$rc"
 }
 
+# finding_of <check> — extract concise, actionable finding lines from a check
+# log for summaries and CI annotations (empty on pass / no parsable finding).
+finding_of() {
+  local name="$1" log="$LOG_DIR/$1.log" raw="" max_lines="${GUARD_MAX_FINDINGS:-8}"
+  [[ -r "$log" ]] || return 0
+
+  case "$name" in
+    format)
+      raw=$(grep -E '^(Would reformat:|(---|\+\+\+) .*\.py$|[0-9]+ files? would be reformatted)' "$log" 2>/dev/null \
+        | grep -v '^+++ ' | sed 's/^--- /would reformat: /' || true) ;;
+    syntax)
+      raw=$(grep -Ei 'invalid syntax|IndentationError|TabError|syntax error|unexpected end of file|unexpected EOF|unclosed delimiter' "$log" 2>/dev/null || true) ;;
+    shell)
+      raw=$(awk '
+        /^In .* line [0-9]+:$/ {
+          loc = $0; sub(/^In /, "", loc); sub(/ line /, ":", loc); sub(/:$/, "", loc); next
+        }
+        /SC[0-9]{4} \(/ {
+          if (match($0, /SC[0-9]{4}/)) {
+            msg = substr($0, RSTART)
+            print (loc == "" ? msg : loc ": " msg)
+          }
+          next
+        }
+        /^diff / {
+          p = $2; sub(/\.orig$/, "", p)
+          print p ": needs shfmt formatting"
+        }
+      ' "$log" 2>/dev/null || true) ;;
+    lint)
+      raw=$(grep -E '^[^[:space:]].*:[0-9]+:[0-9]+: ' "$log" 2>/dev/null || true) ;;
+    types)
+      raw=$(grep -E ' - error: |^[0-9]+ errors?, [0-9]+ warnings?' "$log" 2>/dev/null \
+        | sed -E 's/^[[:space:]]+//' || true) ;;
+    deadcode)
+      raw=$(grep -E '^[^[:space:]].*:[0-9]+: ' "$log" 2>/dev/null || true) ;;
+    security)
+      raw=$(awk '
+        /^>> Issue: / { issue = $0; sub(/^>> Issue: /, "", issue); next }
+        /^   Location: / {
+          loc = $0; sub(/^   Location: /, "", loc)
+          print (issue == "" ? loc : loc ": " issue); issue = ""; next
+        }
+      ' "$log" 2>/dev/null || true) ;;
+    sast)
+      raw=$(awk '
+        /^[[:space:]]*[^[:space:]].*\.(py|pyi|js|jsx|ts|tsx|rs|go|rb|java|php)$/ {
+          file = $0; sub(/^[[:space:]]+/, "", file); sub(/[[:space:]]+$/, "", file); next
+        }
+        /❯.*guard\./ {
+          line = $0; sub(/^.*guard\./, "guard.", line); sub(/[[:space:]]+$/, "", line)
+          print (file == "" ? "" : file ": ") line; next
+        }
+        /┆/ { line = $0; sub(/^[[:space:]]*/, "", line); print "  " line }
+      ' "$log" 2>/dev/null || true) ;;
+    secrets)
+      raw=$(awk '
+        /\(detect-secrets\)$/ { print; next }
+        /^detect-secrets: [0-9]+ potential/ { print; next }
+        /^Finding:/ { finding = $0; sub(/^Finding:[[:space:]]*/, "", finding) }
+        /^RuleID:/ { rule = $0; sub(/^RuleID:[[:space:]]*/, "", rule) }
+        /^File:/ { gfile = $0; sub(/^File:[[:space:]]*/, "", gfile) }
+        /^Line:/ { gline = $0; sub(/^Line:[[:space:]]*/, "", gline) }
+        /^Fingerprint:/ { print gfile ":" gline ": " rule " (gitleaks) " finding }
+      ' "$log" 2>/dev/null || true) ;;
+    deps)
+      raw=$(grep -E 'DEP[0-9]{3} |Found [0-9]+ dependency issue' "$log" 2>/dev/null || true) ;;
+    cve)
+      raw=$(awk '
+        /^Found [0-9]+ known / { print }
+        /^  (NEW|REOPENED|OPEN|EXPIRED)[[:space:]]{2,}[^[:space:]]/ { print }
+      ' "$log" 2>/dev/null || true) ;;
+    lockfile)
+      raw=$(grep -E '^error:|^hint:' "$log" 2>/dev/null || true) ;;
+    complexity)
+      raw=$(grep -E 'ERROR:xenon|cyclomatic complexity|rank of' "$log" 2>/dev/null || true) ;;
+    spelling)
+      raw=$(grep -E '^[^[:space:]]+:[0-9]+: ' "$log" 2>/dev/null || true) ;;
+    markdown)
+      raw=$(grep -E '^[^[:space:]].*:[0-9]+(:[0-9]+)? (error|warning) ' "$log" 2>/dev/null || true) ;;
+    yaml)
+      raw=$(
+        grep -E ':[0-9]+:[0-9]+: \[error\]' "$log" 2>/dev/null || true
+        grep -E ':[0-9]+:[0-9]+: \[warning\]' "$log" 2>/dev/null || true
+      ) ;;
+    docker)
+      raw=$(grep -E 'DL[0-9]{4}|[Dd]ockerfile:[0-9]+ ' "$log" 2>/dev/null || true) ;;
+    ci)
+      raw=$(grep -E '^[^[:space:]].*:[0-9]+:[0-9]+: ' "$log" 2>/dev/null || true) ;;
+    hygiene)
+      raw=$(grep -E '^✗|^[[:space:]]{4}[^[:space:]]' "$log" 2>/dev/null || true) ;;
+    tests)
+      raw=$(
+        grep -E '^FAILED |^ERROR |^E   |^Coverage failure: |^tests failed \(exit |^=+ .*(failed|error)' "$log" 2>/dev/null || true
+        awk '
+          /^Name[[:space:]]+Stmts[[:space:]]+Miss/ { in_table = 1; next }
+          in_table && /^TOTAL[[:space:]]/ { print; in_table = 0; next }
+          in_table && /%$/ {
+            pct = $NF; sub(/%$/, "", pct)
+            if (pct + 0 < 100) print
+          }
+        ' "$log" 2>/dev/null || true
+      ) ;;
+  esac
+
+  # Clean ANSI escapes, trailing spaces, blank lines and duplicates.
+  raw=$(printf '%s\n' "$raw" | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g; s/[[:space:]]+$//' \
+    | grep -v '^[[:space:]]*$' | awk '!seen[$0]++' || true)
+
+  if [[ -n "$raw" && -n "$TARGET_DIR" ]]; then
+    raw=$(printf '%s\n' "$raw" | sed "s|$TARGET_DIR/||g")
+  fi
+
+  # Fallback: last few informative log lines so a failure is never blank.
+  if [[ -z "$raw" ]]; then
+    raw=$(grep -v '^[[:space:]]*$' "$log" 2>/dev/null | tail -n 3 \
+      | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' || true)
+  fi
+  [[ -n "$raw" ]] || return 0
+
+  local total
+  total=$(printf '%s\n' "$raw" | wc -l | tr -d ' ')
+  if (( total > max_lines )); then
+    printf '%s\n' "$raw" | head -n "$max_lines"
+    printf '... (%d more finding(s) in %s)\n' "$((total - max_lines))" "$log"
+  else
+    printf '%s\n' "$raw"
+  fi
+}
+
 # ── parallel runner ───────────────────────────────────────────────────────
 
 run_check_bg() {
@@ -897,7 +1032,15 @@ emit_result() {
          printf '%s⏭ %s%s %s%s%s\n' "$C_YELLOW" "$name" "$C_RESET" "$C_DIM" "$note" "$C_RESET"
        fi ;;
     *) status=fail; FAIL_N=$((FAIL_N + 1))
-       printf '%s✗ %s%s — see %s\n' "$C_RED" "$name" "$C_RESET" "$LOG_DIR/$name.log" ;;
+       local hint first
+       hint=$(finding_of "$name" || true)
+       if [[ -n "$hint" ]]; then
+         first="${hint%%$'\n'*}"
+         printf '%s✗ %s%s — %s\n' "$C_RED" "$name" "$C_RESET" "$first"
+         printf '  %slog: %s%s\n' "$C_DIM" "$LOG_DIR/$name.log" "$C_RESET"
+       else
+         printf '%s✗ %s%s — see %s\n' "$C_RED" "$name" "$C_RESET" "$LOG_DIR/$name.log"
+       fi ;;
   esac
 
   {
@@ -940,8 +1083,27 @@ run_selected_checks() {
 }
 
 print_summary() {
-  local status name rc dur desc color
+  local status name rc dur desc color finding first note
   printf '\n%s── summary ──────────────────────────────────────────────%s\n' "$C_BOLD" "$C_RESET"
+
+  # One-line findings for failed checks (consumed by CI annotations).
+  : > "$FINDINGS_FILE"
+  while IFS='|' read -r status name rc dur desc; do
+    [[ "$status" == "fail" ]] || continue
+    finding=$(finding_of "$name" || true)
+    first="${finding%%$'\n'*}"
+    if [[ "$name" == "cve" && "$finding" == *$'\n'* ]]; then
+      local advisory
+      advisory=$(printf '%s\n' "$finding" | grep -E '^  (NEW|REOPENED|OPEN|EXPIRED)[[:space:]]{2,}[^[:space:]]' | head -n 1 | tr -s ' ' || true)
+      [[ -n "$advisory" ]] && first="$advisory"
+    fi
+    first="${first#"${first%%[![:space:]]*}"}"
+    first="${first//$'\t'/ }"; first="${first//$'\r'/ }"
+    [[ -n "$first" ]] || first="see logs/$name.log"
+    printf '%s\t%s\n' "$name" "$first" >> "$FINDINGS_FILE"
+  done <<EOF
+$RESULTS
+EOF
 
   {
     printf 'target: %s\n' "$TARGET_DIR"
@@ -954,10 +1116,69 @@ print_summary() {
     done <<EOF
 $RESULTS
 EOF
+    if [[ "$FAIL_N" -gt 0 ]]; then
+      printf '\nfailed check findings:\n'
+      while IFS='|' read -r status name rc dur desc; do
+        [[ "$status" == "fail" ]] || continue
+        finding=$(finding_of "$name" || true)
+        [[ -n "$finding" ]] || finding="(no parsed finding; see $LOG_DIR/$name.log)"
+        printf '\n[%s] %s\n' "$name" "$desc"
+        printf '%s\n' "$finding" | sed 's/^/  /'
+      done <<EOF
+$RESULTS
+EOF
+    fi
+    if [[ "$SKIP_N" -gt 0 ]]; then
+      printf '\nskipped checks:\n'
+      while IFS='|' read -r status name rc dur desc; do
+        [[ "$status" == "skip" ]] || continue
+        note=$(grep -v '^[[:space:]]*$' "$LOG_DIR/$name.log" 2>/dev/null | tail -n 1 || true)
+        printf '  %-12s %s\n' "$name" "${note:-skipped}"
+      done <<EOF
+$RESULTS
+EOF
+    fi
     printf '\nlog files: %s\ncombined report: %s\n' "$LOG_DIR" "$REPORT_FILE"
   } > "$SUMMARY_FILE"
 
-  # Console summary (colored)
+  # Markdown summary for GitHub Actions step summaries / PR comments.
+  {
+    printf '# guard-my-code report\n\n'
+    printf -- "- **Target:** \`%s\`\n" "$TARGET_DIR"
+    printf -- "- **Output:** \`%s\`\n" "$OUT_DIR"
+    printf -- '- **Result:** %d failed, %d passed, %d skipped\n\n' "$FAIL_N" "$PASS_N" "$SKIP_N"
+    printf '| Status | Check | Time | Description |\n|---|---|---|---|\n'
+    while IFS='|' read -r status name rc dur desc; do
+      [[ -n "$status" ]] || continue
+      printf "| %s | \`%s\` | %ss | %s |\n" "$(printf '%s' "$status" | tr '[:lower:]' '[:upper:]')" "$name" "$dur" "$desc"
+    done <<EOF
+$RESULTS
+EOF
+    if [[ "$FAIL_N" -gt 0 ]]; then
+      printf '\n## Failed check findings\n'
+      while IFS='|' read -r status name rc dur desc; do
+        [[ "$status" == "fail" ]] || continue
+        finding=$(finding_of "$name" || true)
+        [[ -n "$finding" ]] || finding="(no parsed finding; see logs/$name.log)"
+        printf "\n### FAIL \`%s\` — %s\n\n\`\`\`\`\n%s\n\`\`\`\`\n" "$name" "$desc" "$finding"
+      done <<EOF
+$RESULTS
+EOF
+    fi
+    if [[ "$SKIP_N" -gt 0 ]]; then
+      printf '\n## Skipped checks\n\n'
+      while IFS='|' read -r status name rc dur desc; do
+        [[ "$status" == "skip" ]] || continue
+        note=$(grep -v '^[[:space:]]*$' "$LOG_DIR/$name.log" 2>/dev/null | tail -n 1 || true)
+        printf -- "- \`%s\`: %s\n" "$name" "${note:-skipped}"
+      done <<EOF
+$RESULTS
+EOF
+    fi
+    printf '\nFull raw tool output is in report.txt and logs/<check>.log in the output directory.\n'
+  } > "$SUMMARY_MD"
+
+  # Console summary (colored), with the concrete finding under failed checks.
   while IFS='|' read -r status name rc dur desc; do
     [[ -n "$status" ]] || continue
     case "$status" in
@@ -968,6 +1189,12 @@ EOF
     printf '  %s%-4s%s %-12s %5ss  %s%s%s\n' \
       "$color" "$(printf '%s' "$status" | tr '[:lower:]' '[:upper:]')" \
       "$C_RESET" "$name" "$dur" "$C_DIM" "$desc" "$C_RESET"
+    if [[ "$status" == "fail" ]]; then
+      finding=$(finding_of "$name" || true)
+      if [[ -n "$finding" ]]; then
+        printf '%s\n' "$finding" | sed 's/^/        /'
+      fi
+    fi
   done <<EOF
 $RESULTS
 EOF
@@ -1034,9 +1261,12 @@ main() {
   CACHE_DIR="$OUT_DIR/.cache"
   REPORT_FILE="$OUT_DIR/report.txt"
   SUMMARY_FILE="$OUT_DIR/summary.txt"
+  SUMMARY_MD="$OUT_DIR/summary.md"
+  FINDINGS_FILE="$OUT_DIR/findings.tsv"
   RESULTS_FILE="$OUT_DIR/results.tsv"
   rm -rf "$LOG_DIR" "$WORK_DIR" "$CACHE_DIR" "$OUT_DIR/coverage-html"
   mkdir -p "$LOG_DIR" "$WORK_DIR" "$CACHE_DIR"
+  : > "$REPORT_FILE"
 
   if [[ -z "${GUARD_CVE_STATE:-}" ]]; then CVE_STATE="$OUT_DIR/cve-state.json"
   else CVE_STATE="$GUARD_CVE_STATE"; fi
@@ -1065,10 +1295,12 @@ main() {
 
   collect_files
 
-  printf 'guard-my-code — deterministic scan\n' >> "$REPORT_FILE"
-  printf 'target: %s\noutput: %s\nstarted_utc: %s\n' \
-    "$TARGET_DIR" "$OUT_DIR" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$REPORT_FILE"
-  printf 'checks: %s\n' "${CHECK_ORDER[*]}" >> "$REPORT_FILE"
+  {
+    printf 'guard-my-code — deterministic scan\n'
+    printf 'target: %s\noutput: %s\nstarted_utc: %s\n' \
+      "$TARGET_DIR" "$OUT_DIR" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'checks: %s\n' "${CHECK_ORDER[*]}"
+  } >> "$REPORT_FILE"
   printf 'status\tcheck\texit\tduration_s\tdescription\n' > "$RESULTS_FILE"
 
   run_selected_checks

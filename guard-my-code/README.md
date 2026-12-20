@@ -51,9 +51,11 @@ Useful options:
 
 Artifacts are written to the output directory (default
 `<target>-guard-output`). The main artifact is `report.txt`, the concatenated
-raw output of every selected check. `summary.txt`, `results.tsv`, and
-`logs/<check>.log` are also written there. The target folder is never
-modified.
+raw output of every selected check. `summary.txt` includes the concrete
+findings for every failed check, `summary.md` is its Markdown version for
+GitHub step summaries, `findings.tsv` has one headline finding per failed check
+for CI annotations, and `results.tsv` / `logs/<check>.log` are also written
+there. The target folder is never modified.
 
 Exit codes: `0` all selected checks pass or skip, `1` at least one check
 failed, `2` usage error. `--strict` turns skipped checks into failures.
@@ -69,8 +71,10 @@ failed, `2` usage error. `--strict` turns skipped checks into failures.
    not part of the scanned tree.
 4. Runs `guard-my-code.sh` against `$GITHUB_WORKSPACE`, writing outputs to
    `$RUNNER_TEMP/guard-out`.
-5. Adds `summary.txt` to the GitHub step summary and uploads the full report
-   directory as the `guard-my-code-report` artifact even when the scan fails.
+5. Adds `summary.md` (table plus concrete findings for each failed check) to
+   the GitHub step summary, emits a workflow error annotation for each failed
+   check from `findings.tsv`, and uploads the full report directory as the
+   `guard-my-code-report` artifact even when the scan fails.
 
 The job fails when the scan fails, acting as a quality and security gate.
 `~/.cache/guard-my-code` is cached between runs to speed up binary
