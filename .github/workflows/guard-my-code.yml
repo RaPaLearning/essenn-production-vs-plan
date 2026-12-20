@@ -2,12 +2,18 @@ name: Guard My Code
 
 on:
   push:
+    branches:
+      - main
+      - new_guard_test
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   guard-my-code:
     runs-on: ubuntu-latest
-
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -15,7 +21,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version-file: ".python-version"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -23,15 +29,41 @@ jobs:
           enable-cache: true
 
       - name: Set up Node.js
-        # guard-my-code.sh uses `npx jscpd`, so we install Node.js first.
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Install project and CI dependencies
-        run: |
-          uv sync
-          npm install --no-save jscpd
+      - name: Cache guard-my-code binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/guard-my-code
+          key: guard-tools-${{ runner.os }}-${{ hashFiles('guard-my-code/*') }}
 
-      - name: Run guard-my-code.sh
-        run: uv run bash ./guard-my-code.sh
+      - name: Install project and test dependencies
+        run: |
+          uv sync --frozen
+          uv pip install pytest
+
+      - name: Stage scanner outside target tree
+        run: mv guard-my-code "$RUNNER_TEMP/guard-my-code"
+
+      - name: Run guard-my-code
+        run: |
+          "$RUNNER_TEMP/guard-my-code/guard-my-code.sh" "$GITHUB_WORKSPACE" \
+            -o "$RUNNER_TEMP/guard-out" \
+            --no-color
+
+      - name: Add result summary
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/guard-out/summary.txt" ]]; then
+            cat "$RUNNER_TEMP/guard-out/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload full report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guard-my-code-report
+          path: ${{ runner.temp }}/guard-out/
+          retention-days: 14
