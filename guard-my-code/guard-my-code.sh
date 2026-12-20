@@ -981,14 +981,14 @@ finding_of() {
   raw=$(printf '%s\n' "$raw" | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g; s/[[:space:]]+$//' \
     | grep -v '^[[:space:]]*$' | awk '!seen[$0]++' || true)
 
-  if [[ -n "$raw" && -n "$TARGET_DIR" ]]; then
-    raw="${raw//"$TARGET_DIR/"/}"
-  fi
-
   # Fallback: last few informative log lines so a failure is never blank.
   if [[ -z "$raw" ]]; then
     raw=$(grep -v '^[[:space:]]*$' "$log" 2>/dev/null | tail -n 3 \
       | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' || true)
+  fi
+
+  if [[ -n "$raw" && -n "$TARGET_DIR" ]]; then
+    raw="${raw//"$TARGET_DIR/"/}"
   fi
   [[ -n "$raw" ]] || return 0
 
