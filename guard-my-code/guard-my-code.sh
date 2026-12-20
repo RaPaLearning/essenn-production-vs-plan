@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# guard-my-code.sh — deterministic quality & security gate for a codebase.
+# guard-my-code.sh — deterministic quality & security gate for a Rust codebase.
 #
 # Read-only scanner: takes a target folder, runs deterministic tools, and
 # writes every tool's raw output to an output directory. The main artifact is
 # report.txt — the concatenated output of all tools, in a stable order.
 #
-# Based on guard-my-code.sh with these changes:
-#   - jscpd / duplicate-code detection removed
-#   - formatting is check-only (ruff format --check), never mutates the target
-#   - runs checks in parallel (GUARD_JOBS, default 4) with deterministic report order
-#   - Semgrep runs bundled local rules (fast, offline); p/python registry rules
-#     are opt-in with --semgrep-registry or GUARD_SEMGREP_REGISTRY=1
+# Rust adaptation of guard-my-code.sh:
+#   - Cargo/Rust checks: cargo fmt --check, rustfmt syntax parse, cargo clippy,
+#     cargo check, dead_code lint, cargo machete, cargo audit (CVE tracker),
+#     cargo llvm-cov, lizard (Rust), bundled Semgrep Rust rules
+#   - formatting is check-only (never mutates the target)
+#   - build artifacts go to the output directory (CARGO_TARGET_DIR), never to
+#     the target folder; Cargo checks require a committed Cargo.lock and pass
+#     --locked so the target stays read-only
+#   - runs checks in parallel (GUARD_JOBS, default 4) with deterministic order
+#   - Semgrep runs bundled local rules (fast, offline); registry rules are
+#     opt-in with --semgrep-registry or GUARD_SEMGREP_REGISTRY=1
 #   - secret scanning works without a .secrets.baseline (working-tree scan)
-#   - gitleaks, hadolint and actionlint binaries are fetched on demand (pinned)
-#   - all generated files (logs, cache, coverage, CVE state) stay in the output dir
+#   - gitleaks/hadolint/actionlint and cargo-audit/cargo-machete/cargo-llvm-cov
+#     binaries are fetched on demand (pinned)
+#   - all generated files (logs, caches, coverage, CVE state) stay in the
+#     output directory
 #
 # Usage: ./guard-my-code.sh <target-dir> [-o <output-dir>] [options]
 #   -o, --output DIR  where artifacts go (default: <target-dir>-guard-output)
@@ -22,26 +29,26 @@
 #   --skip a,b,c      skip the named checks
 #   --list            list checks and exit
 #   --strict          treat missing tools / skipped checks as failures
-#   --offline         never download tools; skip checks whose tool is absent
-#   --semgrep-registry  also load registry rules (p/python; needs network, slower)
+#   --offline         never download tools or access the network
+#   --semgrep-registry  also load registry rules (needs network, slower)
 #   --no-color        plain output
 #   -h, --help        this help
 #
 # Env overrides:
 #   GUARD_JOBS=4             parallel check workers
-#   GUARD_COVERAGE_MIN=100   minimum coverage percentage
-#   GUARD_VULTURE_CONF=80    vulture min-confidence (0-100)
-#   GUARD_XENON_MAX=C        max allowed radon complexity (A-F)
+#   GUARD_COVERAGE_MIN=100   minimum line coverage percentage
+#   GUARD_MAX_COMPLEXITY=10  lizard cyclomatic complexity warning threshold
 #   GUARD_MAX_FINDINGS=8     max finding lines shown per failed check
-#   GUARD_TEST_CMD=""        custom command that must produce coverage data
-#   GUARD_PYTHON=""          interpreter (default: target .venv/bin/python or python3)
+#   GUARD_TEST_CMD=""        custom command run instead of cargo llvm-cov
 #   GUARD_CVE_STATE=""       CVE tracker state (default: <output>/cve-state.json)
 #   GUARD_CVE_WAIVERS=""     waivers (default: <target>/.guard/cve-waivers.json
 #                            if present, else <output>/cve-waivers.json)
-#   GUARD_SEMGREP_REGISTRY=0 load semgrep p/python registry rules too (network)
-#   GUARD_SEMGREP_CONFIGS="p/python"  registry configs when registry is enabled
+#   GUARD_SEMGREP_REGISTRY=0 load registry rules too (network)
+#   GUARD_SEMGREP_CONFIGS="p/rust"  registry configs when registry is enabled
 #   GUARD_TOOL_CACHE=~/.cache/guard-my-code/bin  binary tool cache
-#   GUARD_GITLEAKS_VERSION, GUARD_HADOLINT_VERSION, GUARD_ACTIONLINT_VERSION
+#   GUARD_GITLEAKS_VERSION, GUARD_HADOLINT_VERSION, GUARD_ACTIONLINT_VERSION,
+#   GUARD_CARGO_AUDIT_VERSION, GUARD_CARGO_MACHETE_VERSION,
+#   GUARD_CARGO_LLVM_COV_VERSION
 #
 # Outputs (under the output directory):
 #   report.txt        concatenated raw output of all selected checks
@@ -55,13 +62,12 @@
 # Exit status: 0 if all selected checks pass (or skip without --strict), 1 if
 # any check fails, 2 on usage errors.
 #
-# Requires: bash 4.4+, GNU find/xargs. Linux/macOS. Uses uvx/npx if present.
+# Requires: bash 4.4+, GNU find/xargs. Linux/macOS. Uses uvx/npx/cargo if present.
 
 set -Eeuo pipefail
 
 COVERAGE_MIN="${GUARD_COVERAGE_MIN:-100}"
-VULTURE_CONF="${GUARD_VULTURE_CONF:-80}"
-XENON_MAX="${GUARD_XENON_MAX:-C}"
+COMPLEXITY_MAX="${GUARD_MAX_COMPLEXITY:-10}"
 JOBS="${GUARD_JOBS:-4}"
 STRICT="${GUARD_STRICT:-0}"
 OFFLINE="${GUARD_OFFLINE:-0}"
@@ -74,20 +80,23 @@ NO_COLOR="${NO_COLOR:-}"
 TARGET_DIR=""
 OUT_DIR=""
 
-# Pinned Go-binary tool releases (bootstrapped into GUARD_TOOL_CACHE when online).
+# Pinned tool releases (bootstrapped into GUARD_TOOL_CACHE when online).
 GITLEAKS_VERSION="${GUARD_GITLEAKS_VERSION:-8.30.1}"
 HADOLINT_VERSION="${GUARD_HADOLINT_VERSION:-2.17.0}"
 ACTIONLINT_VERSION="${GUARD_ACTIONLINT_VERSION:-1.7.12}"
+CARGO_AUDIT_VERSION="${GUARD_CARGO_AUDIT_VERSION:-0.23.0}"
+CARGO_MACHETE_VERSION="${GUARD_CARGO_MACHETE_VERSION:-0.10.1}"
+CARGO_LLVM_COV_VERSION="${GUARD_CARGO_LLVM_COV_VERSION:-0.9.4}"
 TOOL_CACHE="${GUARD_TOOL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/guard-my-code/bin}"
 
 CHECK_ORDER=(
-  format syntax shell lint types deadcode security sast secrets
+  format syntax shell lint types deadcode sast secrets
   deps cve lockfile complexity spelling markdown yaml docker ci hygiene tests
 )
 FAST_SKIP="sast,tests"
 
+RS_FILES=()
 SH_FILES=()
-PY_FILES=()
 MD_FILES=()
 YAML_FILES=()
 DOCKER_FILES=()
@@ -140,26 +149,25 @@ norm_list() { # "a, b" -> ",a,b,"
 
 desc_of() {
   case "$1" in
-    format)     echo "ruff format --check (read-only)" ;;
-    syntax)     echo "parse every Python file and bash -n every shell script" ;;
+    format)     echo "cargo fmt --check / rustfmt --check (read-only)" ;;
+    syntax)     echo "parse every Rust file with rustfmt and bash -n every shell script" ;;
     shell)      echo "shellcheck + shfmt diff for shell scripts" ;;
-    lint)       echo "ruff check" ;;
-    types)      echo "pyright static type checking" ;;
-    deadcode)   echo "vulture dead code (confidence ${VULTURE_CONF}%)" ;;
-    security)   echo "bandit insecure-code patterns" ;;
-    sast)       echo "semgrep SAST (bundled rules; registry rules optional)" ;;
+    lint)       echo "cargo clippy -- -D warnings" ;;
+    types)      echo "cargo check --workspace --all-targets" ;;
+    deadcode)   echo "cargo check with -D dead_code (unused functions/items)" ;;
+    sast)       echo "semgrep SAST (bundled Rust rules; registry rules optional)" ;;
     secrets)    echo "detect-secrets + gitleaks working-tree secret scan" ;;
-    deps)       echo "deptry dependency issues (missing DEP001, unused DEP002, ...)" ;;
-    cve)        echo "CVE tracker: new/reopened/open/resolved advisories + waivers" ;;
-    lockfile)   echo "uv lock --check (lockfile is up to date)" ;;
-    complexity) echo "xenon cyclomatic complexity (max ${XENON_MAX})" ;;
+    deps)       echo "cargo machete unused dependencies" ;;
+    cve)        echo "CVE tracker (cargo audit): new/reopened/open/resolved + waivers" ;;
+    lockfile)   echo "cargo metadata --locked (Cargo.lock is up to date)" ;;
+    complexity) echo "lizard cyclomatic complexity for Rust (max ${COMPLEXITY_MAX})" ;;
     spelling)   echo "codespell typos" ;;
     markdown)   echo "markdownlint on *.md" ;;
     yaml)       echo "yamllint on *.yml/*.yaml" ;;
     docker)     echo "hadolint on Dockerfiles" ;;
     ci)         echo "actionlint on GitHub workflows" ;;
     hygiene)    echo "conflict markers, debugger leftovers, huge files, .env files" ;;
-    tests)      echo "tests with branch coverage >= ${COVERAGE_MIN}%" ;;
+    tests)      echo "cargo llvm-cov tests with line coverage >= ${COVERAGE_MIN}%" ;;
     *)          echo "" ;;
   esac
 }
@@ -271,6 +279,48 @@ ensure_bin() {
       fi
       install -m 0755 "$tmp/actionlint" "$TOOL_CACHE/actionlint" || { rm -rf "$tmp"; return 200; }
       ;;
+    cargo-audit)
+      tag="x86_64"; [[ "$arch" == "arm64" ]] && tag="aarch64"
+      url="https://github.com/RustSec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/cargo-audit-${tag}-unknown-linux-gnu-v${CARGO_AUDIT_VERSION}.tgz"
+      if ! curl -fsSL --retry 2 -o "$tmp/tool.tgz" "$url" >&2; then
+        rm -rf "$tmp"; echo "SKIP: could not download $name $CARGO_AUDIT_VERSION" >&2; return 200
+      fi
+      if ! tar -xzf "$tmp/tool.tgz" -C "$tmp" >&2; then
+        rm -rf "$tmp"; echo "SKIP: could not extract $name" >&2; return 200
+      fi
+      local abin
+      abin=$(find "$tmp" -type f -name cargo-audit -print -quit 2>/dev/null || true)
+      if [[ -z "$abin" ]]; then rm -rf "$tmp"; echo "SKIP: could not extract $name" >&2; return 200; fi
+      install -m 0755 "$abin" "$TOOL_CACHE/cargo-audit" || { rm -rf "$tmp"; return 200; }
+      ;;
+    cargo-machete)
+      tag="x86_64"; [[ "$arch" == "arm64" ]] && tag="aarch64"
+      url="https://github.com/bnjbvr/cargo-machete/releases/download/v${CARGO_MACHETE_VERSION}/cargo-machete-v${CARGO_MACHETE_VERSION}-${tag}-unknown-linux-musl.tar.gz"
+      if ! curl -fsSL --retry 2 -o "$tmp/tool.tgz" "$url" >&2; then
+        rm -rf "$tmp"; echo "SKIP: could not download $name $CARGO_MACHETE_VERSION" >&2; return 200
+      fi
+      if ! tar -xzf "$tmp/tool.tgz" -C "$tmp" >&2; then
+        rm -rf "$tmp"; echo "SKIP: could not extract $name" >&2; return 200
+      fi
+      local mbin
+      mbin=$(find "$tmp" -type f -name cargo-machete -print -quit 2>/dev/null || true)
+      if [[ -z "$mbin" ]]; then rm -rf "$tmp"; echo "SKIP: could not extract $name" >&2; return 200; fi
+      install -m 0755 "$mbin" "$TOOL_CACHE/cargo-machete" || { rm -rf "$tmp"; return 200; }
+      ;;
+    cargo-llvm-cov)
+      tag="x86_64"; [[ "$arch" == "arm64" ]] && tag="aarch64"
+      url="https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-${tag}-unknown-linux-gnu.tar.gz"
+      if ! curl -fsSL --retry 2 -o "$tmp/tool.tgz" "$url" >&2; then
+        rm -rf "$tmp"; echo "SKIP: could not download $name $CARGO_LLVM_COV_VERSION" >&2; return 200
+      fi
+      if ! tar -xzf "$tmp/tool.tgz" -C "$tmp" >&2; then
+        rm -rf "$tmp"; echo "SKIP: could not extract $name" >&2; return 200
+      fi
+      local cbin
+      cbin=$(find "$tmp" -type f -name cargo-llvm-cov -print -quit 2>/dev/null || true)
+      if [[ -z "$cbin" ]]; then rm -rf "$tmp"; echo "SKIP: could not extract $name" >&2; return 200; fi
+      install -m 0755 "$cbin" "$TOOL_CACHE/cargo-llvm-cov" || { rm -rf "$tmp"; return 200; }
+      ;;
     *)
       rm -rf "$tmp"; return 200 ;;
   esac
@@ -283,11 +333,11 @@ ensure_bin() {
 collect_files() {
   local f
   cd "$TARGET_DIR" || return 1
-  local prune=( -path ./.git -o -path ./.venv -o -path ./node_modules -o -path ./build -o -path ./dist )
+  local prune=( -path ./.git -o -path ./.venv -o -path ./node_modules -o -path ./build -o -path ./dist -o -path ./target )
+  while IFS= read -r -d '' f; do RS_FILES+=("$f"); done < <(
+    find . \( "${prune[@]}" \) -prune -o -type f -name '*.rs' -print0)
   while IFS= read -r -d '' f; do SH_FILES+=("$f"); done < <(
     find . \( "${prune[@]}" \) -prune -o -type f -name '*.sh' -print0)
-  while IFS= read -r -d '' f; do PY_FILES+=("$f"); done < <(
-    find . \( "${prune[@]}" \) -prune -o -type f -name '*.py' -print0)
   while IFS= read -r -d '' f; do MD_FILES+=("$f"); done < <(
     find . \( "${prune[@]}" \) -prune -o -type f -name '*.md' -print0)
   while IFS= read -r -d '' f; do YAML_FILES+=("$f"); done < <(
@@ -304,35 +354,43 @@ collect_files() {
 # Each check runs with cwd = TARGET_DIR. Exit 0 = pass, 1 = fail, 200 = skip.
 
 check_format() {
-  run_uvx ruff ruff --version
-  run_uvx ruff ruff format --check --diff --no-cache .
+  if [[ -f Cargo.toml ]] && have cargo && cargo fmt --version >/dev/null 2>&1; then
+    cargo fmt --version
+    cargo fmt --all -- --check --color never
+    return $?
+  fi
+  [[ ${#RS_FILES[@]} -gt 0 ]] || { echo "no Rust files found"; return 200; }
+  have rustfmt || { echo "SKIP: cargo/rustfmt not installed"; return 200; }
+  rustfmt --version
+  rustfmt --edition 2021 --check --color never --config skip_children=true "${RS_FILES[@]}"
 }
 
 check_syntax() {
-  local f rc=0
-  bash --version | head -n 1
-  "$PY" --version
+  local f rc=0 ran=0 missing=0
+  if [[ ${#RS_FILES[@]} -gt 0 ]]; then
+    if have rustfmt; then
+      ran=1
+      rustfmt --version
+      for f in "${RS_FILES[@]}"; do
+        # Parse without writing: --emit stdout prints formatted source to
+        # stdout (discarded); parse errors go to stderr and return non-zero.
+        rustfmt --edition 2021 --emit stdout --quiet --color never \
+          --config skip_children=true "$f" >/dev/null || rc=1
+      done
+    else
+      missing=1
+      echo "SKIP: rustfmt not installed (cannot parse Rust files)"
+    fi
+  fi
   if [[ ${#SH_FILES[@]} -gt 0 ]]; then
+    ran=1
+    bash --version | head -n 1
     for f in "${SH_FILES[@]}"; do
       bash -n "$f" || rc=1
     done
   fi
-  if [[ ${#PY_FILES[@]} -gt 0 ]]; then
-    printf '%s\0' "${PY_FILES[@]}" | "$PY" -B -c '
-import pathlib, sys
-bad = 0
-for raw in sys.stdin.buffer.read().split(b"\0"):
-    if not raw:
-        continue
-    p = pathlib.Path(raw.decode())
-    try:
-        compile(p.read_bytes(), str(p), "exec")
-    except SyntaxError as e:
-        bad = 1
-        print(f"{p}:{e.lineno}: {e.msg}")
-sys.exit(1 if bad else 0)
-' || rc=1
-  fi
+  [[ $ran -eq 1 ]] || return 200
+  [[ $missing -eq 1 && $rc -eq 0 ]] && return 200
   return "$rc"
 }
 
@@ -349,32 +407,32 @@ check_shell() {
 }
 
 check_lint() {
-  run_uvx ruff ruff --version
-  run_uvx ruff ruff check --no-cache --output-format concise .
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  have cargo || { echo "SKIP: cargo not installed"; return 200; }
+  if ! cargo clippy --version >/dev/null 2>&1; then
+    echo "SKIP: cargo clippy is not installed (rustup component add clippy)"; return 200
+  fi
+  [[ -f Cargo.lock ]] || { echo "SKIP: no Cargo.lock (commit Cargo.lock; cargo runs with --locked)"; return 200; }
+  cargo clippy --version
+  cargo clippy --color never --workspace --all-targets --locked \
+    --message-format=short -- -D warnings
 }
 
 check_types() {
-  [[ ${#PY_FILES[@]} -gt 0 ]] || { echo "no Python files found"; return 200; }
-  run_uvx pyright pyright --version
-  run_uvx pyright pyright --pythonpath "$PY" .
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  have cargo || { echo "SKIP: cargo not installed"; return 200; }
+  [[ -f Cargo.lock ]] || { echo "SKIP: no Cargo.lock (commit Cargo.lock; cargo runs with --locked)"; return 200; }
+  cargo --version
+  cargo check --color never --workspace --all-targets --locked --message-format=short
 }
 
 check_deadcode() {
-  local out rc=0
-  out=$(run_uvx vulture vulture --min-confidence "$VULTURE_CONF" \
-    --exclude .venv,.git,node_modules,build,dist . 2>&1) || rc=$?
-  if [[ "$rc" -eq 200 ]]; then printf '%s\n' "$out"; return 200; fi
-  if [[ "$rc" -ne 0 ]]; then printf '%s\n' "$out"; return "$rc"; fi
-  if [[ -n "$out" ]]; then
-    printf '%s\n' "$out"
-    echo "✗ vulture found unused code (adjust GUARD_VULTURE_CONF or add a whitelist file)"
-    return 1
-  fi
-}
-
-check_security() {
-  run_uvx bandit bandit --version | head -n 1 || true
-  run_uvx bandit bandit -q -r . -x ./.venv,./.git,./node_modules,./build,./dist
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  have cargo || { echo "SKIP: cargo not installed"; return 200; }
+  [[ -f Cargo.lock ]] || { echo "SKIP: no Cargo.lock (commit Cargo.lock; cargo runs with --locked)"; return 200; }
+  echo "RUSTFLAGS=-D dead_code"
+  RUSTFLAGS="-D dead_code${RUSTFLAGS:+ $RUSTFLAGS}" \
+    cargo check --color never --workspace --all-targets --locked --message-format=short
 }
 
 check_sast() {
@@ -383,9 +441,10 @@ check_sast() {
   run_uvx semgrep semgrep --version || true
   local args=(--metrics=off --error --quiet --disable-version-check
     --exclude .venv --exclude node_modules --exclude .git --exclude build --exclude dist
+    --exclude target
     --config "$SEMGREP_LOCAL_RULES")
   if [[ "$OFFLINE" -eq 0 && "$SEMGREP_REGISTRY" -eq 1 ]]; then
-    local cfg="${GUARD_SEMGREP_CONFIGS:-p/python}"
+    local cfg="${GUARD_SEMGREP_CONFIGS:-p/rust}"
     local saved_ifs="$IFS" c
     IFS=','
     for c in $cfg; do
@@ -404,7 +463,7 @@ check_secrets() {
   rm -f "$tmp_json"
 
   while IFS= read -r -d '' f; do files+=("$f"); done < <(
-    find . \( -path ./.git -o -path ./.venv -o -path ./node_modules -o -path ./build -o -path ./dist \) -prune \
+    find . \( -path ./.git -o -path ./.venv -o -path ./node_modules -o -path ./build -o -path ./dist -o -path ./target \) -prune \
       -o -type f -print0)
 
   # detect-secrets: baseline hook when baseline exists, else working-tree scan.
@@ -419,7 +478,7 @@ check_secrets() {
     echo "no .secrets.baseline — running detect-secrets working-tree scan"
     r=0
     run_uvx detect-secrets detect-secrets scan --all-files \
-      --exclude-files '(^|/)(\.git|\.venv|node_modules|build|dist)/' . >"$tmp_json" || r=$?
+      --exclude-files '(^|/)(\.git|\.venv|node_modules|build|dist|target)/' . >"$tmp_json" || r=$?
     if [[ $r -ne 200 ]]; then
       ran=1
       if [[ ! -s "$tmp_json" ]]; then
@@ -478,6 +537,7 @@ paths = [
   '''(^|/)node_modules/''',
   '''(^|/)build/''',
   '''(^|/)dist/''',
+  '''(^|/)target/''',
 ]
 TOMLEOF
       gargs+=(--config "$glcfg")
@@ -491,62 +551,44 @@ TOMLEOF
 }
 
 check_deps() {
-  [[ -f pyproject.toml ]] || { echo "no pyproject.toml"; return 200; }
-  run_uvx deptry deptry --version
-  run_uvx deptry deptry --no-ansi .
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  local r=0 m=""
+  m=$(ensure_bin cargo-machete) || r=$?
+  if [[ $r -eq 200 || -z "$m" ]]; then echo "SKIP: cargo-machete is not installed"; return 200; fi
+  "$m" --version
+  "$m" --skip-target-dir .
 }
 
 check_cve() {
-  [[ "$OFFLINE" -eq 0 ]] || { echo "SKIP: offline mode (CVE lookup needs network)"; return 200; }
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  [[ -f Cargo.lock ]] || { echo "SKIP: no Cargo.lock (cargo audit needs a committed lockfile)"; return 200; }
 
-  local json req rc=0 now audit_args=()
-  run_uvx pip-audit pip-audit --version || true
-  json=$(mktemp)
-  # When every requirement is pinned (e.g. a lock file or pinned
-  # requirements.txt), audit it directly without invoking pip's resolver.
-  # This is much faster and still checks every pinned package.
-  requirements_pinned() {
-    "$PY" -B -c '
-import pathlib, re, sys
-path = pathlib.Path(sys.argv[1])
-if not path.is_file():
-    sys.exit(1)
-pinned = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[^\]]+\])?==[^=].*$")
-for raw in path.read_text().splitlines():
-    line = raw.split("#", 1)[0].strip()
-    if not line:
-        continue
-    if not pinned.match(line):
-        sys.exit(1)
-sys.exit(0)
-' "$1"
-  }
-  if [[ -f pyproject.toml ]] && have uv && [[ -f uv.lock ]]; then
-    req=$(mktemp)
-    if uv export --no-hashes --no-emit-project -o "$req" >/dev/null 2>&1; then
-      if requirements_pinned "$req"; then audit_args=(--disable-pip --no-deps); fi
-      run_uvx pip-audit pip-audit -f json "${audit_args[@]}" -r "$req" >"$json" || rc=$?
-      rm -f "$req"
-    else
-      rm -f "$req"
-      run_uvx pip-audit pip-audit -f json . >"$json" || rc=$?
-    fi
-  elif [[ -f requirements.txt ]]; then
-    if requirements_pinned requirements.txt; then audit_args=(--disable-pip --no-deps); fi
-    run_uvx pip-audit pip-audit -f json "${audit_args[@]}" -r requirements.txt >"$json" || rc=$?
-  else
-    run_uvx pip-audit pip-audit -f json . >"$json" || rc=$?
+  local r=0 abin="" json rc=0 now prc=0
+  abin=$(ensure_bin cargo-audit) || r=$?
+  if [[ $r -eq 200 || -z "$abin" ]]; then echo "SKIP: cargo-audit is not installed"; return 200; fi
+  "$abin" --version
+
+  # Reuse the local RustSec advisory database when present (fast, works
+  # offline). The first online run lets cargo-audit fetch/update it.
+  local db_path="${CARGO_HOME:-$HOME/.cargo}/advisory-db"
+  local args=(audit --json)
+  if [[ -d "$db_path" || "$OFFLINE" -eq 1 ]]; then
+    args+=(--no-fetch)
+  fi
+  if [[ "$OFFLINE" -eq 1 && ! -d "$db_path" ]]; then
+    echo "SKIP: offline mode and no local RustSec advisory DB at $db_path"
+    return 200
   fi
 
-  if [[ "$rc" -eq 200 ]]; then rm -f "$json"; return 200; fi
+  json=$(mktemp)
+  "$abin" "${args[@]}" >"$json" || rc=$?
   if [[ ! -s "$json" ]]; then
-    echo "pip-audit produced no JSON (rc=$rc)"
+    echo "cargo audit produced no JSON (rc=$rc)"
     rm -f "$json"
     return 1
   fi
 
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  local prc=0
   "$PY" -B - "$json" "$CVE_STATE" "$CVE_WAIVERS" "$now" <<'PYEOF' || prc=$?
 import json, os, sys
 
@@ -565,27 +607,32 @@ def load(path, default):
         return default
 
 
-deps = (load(audit_path, {}) or {}).get("dependencies") or []
+data = load(audit_path, {}) or {}
+vulns = (data.get("vulnerabilities") or {}).get("list") or []
 
 current = {}
-for dep in deps:
-    pkg = dep.get("name") or "?"
-    version = dep.get("version") or "?"
-    for vuln in dep.get("vulns") or []:
-        vid = vuln.get("id") or "UNKNOWN"
-        current[(pkg, vid)] = {
-            "package": pkg,
-            "version": version,
-            "id": vid,
-            "aliases": vuln.get("aliases") or [],
-            "fix_versions": vuln.get("fix_versions") or [],
-        }
+for v in vulns:
+    advisory = v.get("advisory") or {}
+    pkg = v.get("package") or {}
+    name = pkg.get("name") or advisory.get("package") or "?"
+    version = pkg.get("version") or "?"
+    vid = advisory.get("id") or "UNKNOWN"
+    current[(name, vid)] = {
+        "package": name,
+        "version": version,
+        "id": vid,
+        "aliases": advisory.get("aliases") or [],
+        "fix_versions": (v.get("versions") or {}).get("patched") or [],
+    }
 
 state = load(state_path, {})
 entries = state.setdefault("entries", {})
 
 waiver_data = load(waiver_path, {"waivers": []})
-waivers = [w for w in waiver_data.get("waivers") or [] if w.get("id")]
+if isinstance(waiver_data, list):
+    waivers = [w for w in waiver_data if w.get("id")]
+else:
+    waivers = [w for w in waiver_data.get("waivers") or [] if w.get("id")]
 
 
 def find_waiver(pkg, vid, aliases):
@@ -665,7 +712,7 @@ def show(tag, entry):
     aliases = ", ".join(a for a in entry.get("aliases") or [] if a != entry["id"])
     extra = f"  ({aliases})" if aliases else ""
     print(
-        f"  {tag:<9} {entry['package']:<26} {entry['id']:<22} "
+        f"  {tag:<9} {entry['package']:<26} {entry['id']:<24} "
         f"{entry.get('version', '?'):<12} fix: {fix}{extra}"
     )
 
@@ -731,7 +778,7 @@ blocking = new or reopened or still_open or expired
 if blocking:
     print(f"\n  report: {report_path}")
     print(f"  to accept a risk, add to {waiver_path}:")
-    print('    {"id": "CVE-...", "package": "...", "reason": "...", "expires": "YYYY-MM-DD"}')
+    print('    {"id": "RUSTSEC-...", "package": "...", "reason": "...", "expires": "YYYY-MM-DD"}')
 sys.exit(1 if blocking else 0)
 PYEOF
   rm -f "$json"
@@ -739,27 +786,29 @@ PYEOF
 }
 
 check_lockfile() {
-  [[ -f pyproject.toml ]] || { echo "no pyproject.toml"; return 200; }
-  [[ -f uv.lock ]] || { echo "SKIP: no uv.lock (not a uv-managed project)"; return 200; }
-  have uv || { echo "SKIP: uv is not installed"; return 200; }
-  uv --version
-  uv lock --check
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  [[ -f Cargo.lock ]] || { echo "SKIP: no Cargo.lock"; return 200; }
+  have cargo || { echo "SKIP: cargo is not installed"; return 200; }
+  cargo --version
+  local args=(metadata --format-version 1 --locked)
+  [[ "$OFFLINE" -eq 1 ]] && args+=(--offline)
+  cargo "${args[@]}" >/dev/null
 }
 
 check_complexity() {
-  [[ ${#PY_FILES[@]} -gt 0 ]] || { echo "no Python files found"; return 200; }
-  run_uvx xenon xenon --version
-  run_uvx xenon xenon --max-absolute "$XENON_MAX" --exclude ".venv,node_modules,build,dist" .
+  [[ ${#RS_FILES[@]} -gt 0 ]] || { echo "no Rust files found"; return 200; }
+  run_uvx lizard lizard --version
+  run_uvx lizard lizard -l rust -C "$COMPLEXITY_MAX" "${RS_FILES[@]}"
 }
 
 check_spelling() {
   run_uvx codespell codespell --version
-  run_uvx codespell codespell --skip=".git,.venv,node_modules,build,dist,uv.lock,*.lock" .
+  run_uvx codespell codespell --skip=".git,.venv,node_modules,build,dist,target,Cargo.lock,*.lock" .
 }
 
 check_markdown() {
   [[ ${#MD_FILES[@]} -gt 0 ]] || { echo "no markdown files found"; return 200; }
-  run_npx markdownlint-cli2 markdownlint-cli2 "**/*.md" "#node_modules" "#.venv" "#build" "#dist"
+  run_npx markdownlint-cli2 markdownlint-cli2 "**/*.md" "#node_modules" "#.venv" "#build" "#dist" "#target"
 }
 
 check_yaml() {
@@ -788,17 +837,17 @@ check_ci() {
 
 check_hygiene() {
   local rc=0 files dbg big envs
-  local prune=( -path ./.git -o -path ./.venv -o -path ./node_modules -o -path ./build -o -path ./dist )
+  local prune=( -path ./.git -o -path ./.venv -o -path ./node_modules -o -path ./build -o -path ./dist -o -path ./target )
 
   files=$(grep -rlIE --exclude-dir=.git --exclude-dir=.venv --exclude-dir=node_modules \
-    --exclude-dir=build --exclude-dir=dist '^(<<<<<<< |>>>>>>> )' . 2>/dev/null || true)
+    --exclude-dir=build --exclude-dir=dist --exclude-dir=target '^(<<<<<<< |>>>>>>> )' . 2>/dev/null || true)
   if [[ -n "$files" ]]; then
     echo "✗ merge-conflict markers in:"; printf '%s\n' "$files" | sed 's/^/    /'; rc=1
   fi
 
-  dbg=$(grep -rnE --include='*.py' --exclude-dir=.git --exclude-dir=.venv \
-    --exclude-dir=node_modules --exclude-dir=build --exclude-dir=dist \
-    'breakpoint\(\)|pdb\.set_trace\(\)|import pdb' . 2>/dev/null || true)
+  dbg=$(grep -rnE --include='*.rs' --include='*.py' --exclude-dir=.git --exclude-dir=.venv \
+    --exclude-dir=node_modules --exclude-dir=build --exclude-dir=dist --exclude-dir=target \
+    'dbg![[:space:]]*\(|breakpoint\(\)|pdb\.set_trace\(\)|import pdb' . 2>/dev/null || true)
   if [[ -n "$dbg" ]]; then
     echo "✗ debugger leftovers:"; printf '%s\n' "$dbg" | sed 's/^/    /'; rc=1
   fi
@@ -821,47 +870,70 @@ check_hygiene() {
 }
 
 check_tests() {
-  [[ -d tests ]] || { echo "no tests/ directory"; return 200; }
-  local cov_dir="$WORK_DIR/coverage" html_dir="$OUT_DIR/coverage-html" r rc=0
-  mkdir -p "$cov_dir"
-  rm -f "$cov_dir"/.coverage*
-  export COVERAGE_FILE="$cov_dir/.coverage"
-
-  local cov=()
-  if "$PY" -c 'import coverage, pytest' >/dev/null 2>&1; then
-    cov=("$PY" -m coverage)
-  elif [[ "$OFFLINE" -eq 0 ]] && have uvx; then
-    cov=(uvx --from coverage --with pytest coverage)
-  else
-    echo "SKIP: coverage/pytest is not installed"
-    return 200
+  [[ -f Cargo.toml ]] || { echo "no Cargo.toml"; return 200; }
+  [[ -f Cargo.lock ]] || { echo "SKIP: no Cargo.lock (cargo commands stay read-only with --locked)"; return 200; }
+  if [[ ${#RS_FILES[@]} -gt 0 ]] && ! grep -qE '#\[(tokio::)?test\]|#\[cfg\(test\)\]' "${RS_FILES[@]}"; then
+    echo "no Rust tests found"; return 200
   fi
-  "${cov[@]}" --version
+  have cargo || { echo "SKIP: cargo not installed"; return 200; }
+
+  local r=0 llvc=""
+  llvc=$(ensure_bin cargo-llvm-cov) || r=$?
+  if [[ $r -eq 200 || -z "$llvc" ]]; then echo "SKIP: cargo-llvm-cov is not installed"; return 200; fi
+  local rustup_ok=0 rust_comps=""
+  if have rustup; then
+    rustup_ok=1
+    rust_comps=$(rustup component list --installed 2>/dev/null || true)
+  fi
+  if [[ $rustup_ok -eq 1 && "$rust_comps" != *llvm-tools* ]]; then
+    if [[ "$OFFLINE" -eq 0 ]]; then
+      echo "installing llvm-tools-preview rustup component"
+      rustup component add llvm-tools-preview || { echo "SKIP: could not install llvm-tools-preview"; return 200; }
+    else
+      echo "SKIP: llvm-tools-preview is not installed (--offline)"; return 200
+    fi
+  fi
+  "$llvc" llvm-cov --version
+
+  local html_dir="$OUT_DIR/coverage-html" cov_parent="$WORK_DIR/llvm-cov-html"
+  local cov_target="$WORK_DIR/cargo-target-llvm-cov" log="$WORK_DIR/llvm-cov.log"
+  rm -rf "$html_dir" "$cov_parent"
 
   if [[ -n "${GUARD_TEST_CMD:-}" ]]; then
     echo "+ $GUARD_TEST_CMD"
-    r=0; bash -c "$GUARD_TEST_CMD" || r=$?
-  else
-    r=0
-    "${cov[@]}" run --branch -p -m pytest -q -p no:cacheprovider || r=$?
+    r=0; CARGO_TARGET_DIR="$cov_target" bash -c "$GUARD_TEST_CMD" || r=$?
+    if [[ $r -ne 0 ]]; then echo "tests failed (exit $r)"; return "$r"; fi
+    return 0
   fi
+
+  r=0
+  CARGO_TARGET_DIR="$cov_target" "$llvc" llvm-cov --workspace --locked \
+    --fail-under-lines "$COVERAGE_MIN" >"$log" 2>&1 || r=$?
+  cat "$log"
   if [[ $r -ne 0 ]]; then
-    echo "tests failed (exit $r)"
-    return "$r"
+    if grep -q '^TOTAL' "$log" && ! grep -q 'test result: FAILED' "$log" \
+      && ! grep -q '^error: could not compile' "$log"; then
+      echo "Coverage failure: line coverage is below ${COVERAGE_MIN}%"
+    else
+      echo "tests failed (exit $r)"
+    fi
   fi
-  if [[ ! -f "$COVERAGE_FILE" ]] && ! compgen -G "$cov_dir/.coverage.*" >/dev/null; then
-    echo "no coverage data was produced"
-    return 1
+
+  # Generate the HTML report from the coverage data just produced.
+  if [[ $r -eq 0 ]] || grep -q '^TOTAL' "$log"; then
+    local hrc=0
+    CARGO_TARGET_DIR="$cov_target" "$llvc" llvm-cov report --html \
+      --output-dir "$cov_parent" >/dev/null 2>&1 || hrc=$?
+    if [[ -d "$cov_parent/html" ]]; then
+      mkdir -p "$html_dir"
+      cp -R "$cov_parent/html/." "$html_dir/"
+    fi
+    if [[ $hrc -ne 0 && $r -eq 0 ]]; then
+      echo "failed to generate HTML coverage report (exit $hrc)"
+      r=$hrc
+    fi
   fi
-  "${cov[@]}" combine || rc=$?
-  local crc=0
-  "${cov[@]}" report --fail-under="$COVERAGE_MIN" || crc=$?
-  [[ $crc -ne 0 ]] && rc=$crc
-  rm -rf "$html_dir"
-  local hrc=0
-  "${cov[@]}" html -d "$html_dir" || hrc=$?
-  [[ $hrc -ne 0 && $rc -eq 0 ]] && rc=$hrc
-  return "$rc"
+  return "$r"
 }
 
 # finding_of <check> — extract concise, actionable finding lines from a check
@@ -872,10 +944,9 @@ finding_of() {
 
   case "$name" in
     format)
-      raw=$(grep -E '^(Would reformat:|(---|\+\+\+) .*\.py$|[0-9]+ files? would be reformatted)' "$log" 2>/dev/null \
-        | grep -v '^+++ ' | sed 's/^--- /would reformat: /' || true) ;;
+      raw=$(grep -E '^Diff in |^error: ' "$log" 2>/dev/null || true) ;;
     syntax)
-      raw=$(grep -Ei 'invalid syntax|IndentationError|TabError|syntax error|unexpected end of file|unexpected EOF|unclosed delimiter' "$log" 2>/dev/null || true) ;;
+      raw=$(grep -E '^error(\[|:)|^ *--> |syntax error|unexpected end of file' "$log" 2>/dev/null || true) ;;
     shell)
       raw=$(awk '
         /^In .* line [0-9]+:$/ {
@@ -893,24 +964,11 @@ finding_of() {
           print p ": needs shfmt formatting"
         }
       ' "$log" 2>/dev/null || true) ;;
-    lint)
-      raw=$(grep -E '^[^[:space:]].*:[0-9]+:[0-9]+: ' "$log" 2>/dev/null || true) ;;
-    types)
-      raw=$(grep -E ' - error: |^[0-9]+ errors?, [0-9]+ warnings?' "$log" 2>/dev/null \
-        | sed -E 's/^[[:space:]]+//' || true) ;;
-    deadcode)
-      raw=$(grep -E '^[^[:space:]].*:[0-9]+: ' "$log" 2>/dev/null || true) ;;
-    security)
-      raw=$(awk '
-        /^>> Issue: / { issue = $0; sub(/^>> Issue: /, "", issue); next }
-        /^   Location: / {
-          loc = $0; sub(/^   Location: /, "", loc)
-          print (issue == "" ? loc : loc ": " issue); issue = ""; next
-        }
-      ' "$log" 2>/dev/null || true) ;;
+    lint|types|deadcode)
+      raw=$(grep -E '^[^[:space:]].*:[0-9]+:[0-9]+: (error|warning)(\[[A-Z0-9]+\])?: ' "$log" 2>/dev/null || true) ;;
     sast)
       raw=$(awk '
-        /^[[:space:]]*[^[:space:]].*\.(py|pyi|js|jsx|ts|tsx|rs|go|rb|java|php)$/ {
+        /^[[:space:]]*[^[:space:]].*\.(rs|py|pyi|js|jsx|ts|tsx|go|rb|java|php)$/ {
           file = $0; sub(/^[[:space:]]+/, "", file); sub(/[[:space:]]+$/, "", file); next
         }
         /❯.*guard\./ {
@@ -938,16 +996,33 @@ finding_of() {
         /^Fingerprint:/ { print gfile ":" gline ": " rule " (gitleaks) " finding }
       ' "$log" 2>/dev/null || true) ;;
     deps)
-      raw=$(grep -E 'DEP[0-9]{3} |Found [0-9]+ dependency issue' "$log" 2>/dev/null || true) ;;
+      raw=$(awk '
+        / -- .*Cargo\.toml:$/ {
+          pkg = $1; manifest = $3; sub(/:$/, "", manifest); next
+        }
+        /^\t[^[:space:]]/ {
+          dep = $0; sub(/^\t/, "", dep); sub(/[[:space:]].*$/, "", dep)
+          print manifest ": unused dependency `" dep "` (crate " pkg ")"
+        }
+      ' "$log" 2>/dev/null || true)
+      if [[ -z "$raw" ]]; then
+        raw=$(grep -E 'unused dependencies|unused dependency' "$log" 2>/dev/null || true)
+      fi ;;
     cve)
       raw=$(awk '
-        /^Found [0-9]+ known / { print }
         /^  (NEW|REOPENED|OPEN|EXPIRED)[[:space:]]{2,}[^[:space:]]/ { print }
       ' "$log" 2>/dev/null || true) ;;
     lockfile)
-      raw=$(grep -E '^error:|^hint:' "$log" 2>/dev/null || true) ;;
+      raw=$(grep -E '^error:|^help:' "$log" 2>/dev/null || true) ;;
     complexity)
-      raw=$(grep -E 'ERROR:xenon|cyclomatic complexity|rank of' "$log" 2>/dev/null || true) ;;
+      raw=$(awk -v max="$COMPLEXITY_MAX" '
+        /^!!!! Warnings/ { inwarn = 1; next }
+        inwarn && NF >= 6 && $NF ~ /@/ {
+          loc = $NF
+          n = split(loc, p, "@")
+          if (n >= 3) print p[3] ":" p[2] ": " p[1] " cyclomatic complexity " $2 " (max " max ")"
+        }
+      ' "$log" 2>/dev/null || true) ;;
     spelling)
       raw=$(grep -E '^[^[:space:]]+:[0-9]+: ' "$log" 2>/dev/null || true) ;;
     markdown)
@@ -965,13 +1040,16 @@ finding_of() {
       raw=$(grep -E '^✗|^[[:space:]]{4}[^[:space:]]' "$log" 2>/dev/null || true) ;;
     tests)
       raw=$(
-        grep -E '^FAILED |^ERROR |^E   |^Coverage failure: |^tests failed \(exit |^=+ .*(failed|error)' "$log" 2>/dev/null || true
+        grep -E '^test .* FAILED$|^FAILED |^Coverage failure: |^tests failed \(exit |^error(\[|: (test failed|could not compile))|^thread .* panicked at |^assertion .* failed' "$log" 2>/dev/null \
+          | sed -E "s/^thread '[^']*' \([0-9]+\) panicked at /thread panicked at /" || true
         awk '
-          /^Name[[:space:]]+Stmts[[:space:]]+Miss/ { in_table = 1; next }
-          in_table && /^TOTAL[[:space:]]/ { print; in_table = 0; next }
-          in_table && /%$/ {
-            pct = $NF; sub(/%$/, "", pct)
-            if (pct + 0 < 100) print
+          /^Filename[[:space:]]+Regions/ { in_table = 1; next }
+          in_table && /^TOTAL[[:space:]]/ {
+            print "TOTAL: line coverage " $10; in_table = 0; next
+          }
+          in_table && NF >= 10 && $10 ~ /^[0-9.]+%$/ {
+            pct = $10; sub(/%$/, "", pct)
+            if (pct + 0 < 100) print $1 " (" pct "% lines)"
           }
         ' "$log" 2>/dev/null || true
       ) ;;
@@ -1294,18 +1372,15 @@ main() {
     CVE_WAIVERS="$GUARD_CVE_WAIVERS"
   fi
 
-  if [[ -z "$PY" ]]; then
-    if [[ -x "$TARGET_DIR/.venv/bin/python" ]]; then PY="$TARGET_DIR/.venv/bin/python"; else PY=python3; fi
-  fi
+  if [[ -z "$PY" ]]; then PY=python3; fi
 
   export PYTHONDONTWRITEBYTECODE=1
-  export PYRIGHT_PYTHON_IGNORE_WARNINGS=1
-  export PIP_DISABLE_PIP_VERSION_CHECK=1
-  export PIP_NO_INPUT=1
-  export RUFF_CACHE_DIR="$CACHE_DIR/ruff"
+  export CARGO_TARGET_DIR="$WORK_DIR/cargo-target"
+  export CARGO_TERM_COLOR=never
+  export CARGO_TERM_PROGRESS_WHEN=never
+  export CARGO_NET_RETRY=2
   export SEMGREP_SEND_METRICS=off
   export SEMGREP_ENABLE_VERSION_CHECK=0
-  export COVERAGE_FILE="$WORK_DIR/coverage/.coverage"
 
   collect_files
 
