@@ -921,6 +921,14 @@ finding_of() {
       ' "$log" 2>/dev/null || true) ;;
     secrets)
       raw=$(awk '
+        /^Secret Type:/ {
+          stype = $0; sub(/^Secret Type:[[:space:]]*/, "", stype); next
+        }
+        /^Location:/ {
+          loc = $0; sub(/^Location:[[:space:]]*/, "", loc)
+          if (stype != "") print loc ": " stype " (detect-secrets)"
+          stype = ""; next
+        }
         /\(detect-secrets\)$/ { print; next }
         /^detect-secrets: [0-9]+ potential/ { print; next }
         /^Finding:/ { finding = $0; sub(/^Finding:[[:space:]]*/, "", finding) }
@@ -974,7 +982,7 @@ finding_of() {
     | grep -v '^[[:space:]]*$' | awk '!seen[$0]++' || true)
 
   if [[ -n "$raw" && -n "$TARGET_DIR" ]]; then
-    raw=$(printf '%s\n' "$raw" | sed "s|$TARGET_DIR/||g")
+    raw="${raw//"$TARGET_DIR/"/}"
   fi
 
   # Fallback: last few informative log lines so a failure is never blank.
@@ -1098,6 +1106,12 @@ print_summary() {
       [[ -n "$advisory" ]] && first="$advisory"
     fi
     first="${first#"${first%%[![:space:]]*}"}"
+    if [[ "$first" == *: && "$finding" == *$'\n'* ]]; then
+      local detail
+      detail=$(printf '%s\n' "$finding" | sed -n '2p')
+      detail="${detail#"${detail%%[![:space:]]*}"}"
+      if [[ -n "$detail" && "$detail" != "... ("* ]]; then first="$first $detail"; fi
+    fi
     first="${first//$'\t'/ }"; first="${first//$'\r'/ }"
     [[ -n "$first" ]] || first="see logs/$name.log"
     printf '%s\t%s\n' "$name" "$first" >> "$FINDINGS_FILE"
@@ -1247,11 +1261,11 @@ main() {
 
   [[ -n "$TARGET_DIR" ]] || die "missing target directory (try --help)"
   [[ -d "$TARGET_DIR" ]] || die "target directory does not exist: $TARGET_DIR"
-  TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+  TARGET_DIR="$(cd "$TARGET_DIR" && pwd)" || die "cannot enter target directory: $TARGET_DIR"
 
   if [[ -z "$OUT_DIR" ]]; then OUT_DIR="${TARGET_DIR%/}-guard-output"; fi
-  mkdir -p "$OUT_DIR"
-  OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+  mkdir -p "$OUT_DIR" || die "cannot create output directory: $OUT_DIR"
+  OUT_DIR="$(cd "$OUT_DIR" && pwd)" || die "cannot enter output directory: $OUT_DIR"
   if [[ "$OUT_DIR/" == "$TARGET_DIR/"* ]]; then
     printf 'guard-my-code: note: output directory is inside target; generated files may be scanned.\n' >&2
   fi
